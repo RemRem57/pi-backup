@@ -58,43 +58,109 @@ Archive froide : bucket OVH `rzapp-nextcloud-cold`, région `eu-west-par`, class
 
 Le cas le plus probable. Les données ne sont pas en jeu : seul l'OS est à reconstruire.
 
-### A.1 — Préparer une machine
+> Validé par un drill réel le 2026-12-02 (extraction 5 min 48 s, ~20–30 min de bout en bout
+> sans accroc). Matériel à avoir sous la main : **SD ≥ 64 Go** (une SD de 32 Go est à 85 %
+> après restauration) et une **clé USB de secours** flashée en Raspberry Pi OS Lite 64 bits,
+> avec `borgbackup` déjà installé.
+
+### A.1 — Démarrer sur la clé USB de secours
+
+1. `nas-halt`, puis couper la prise Tapo. **Laisser le HDD de backup débranché.**
+2. Clé USB branchée, **slot SD vide**, écran HDMI branché *avant* le démarrage (Pi 5 : pas
+   de sortie vidéo sinon). Rallumer.
+3. Une fois le Pi démarré, insérer la SD cible. Une SD déjà flashée serait bootée en
+   priorité, d'où l'ordre.
+4. `sudo apt install -y borgbackup` si la clé n'a pas déjà Borg.
+5. Brancher le HDD et le monter **par chemin de device** (la SD et la clé flashées depuis la
+   même image ont les mêmes UUID, ne pas monter par UUID). Le HDD est en exFAT : les données
+   sont sur la **partition 2** (la partition 1 fait 128 Mo réservés) :
 
 ```bash
-sudo apt install -y borgbackup
-```
-
-Monter le HDD USB (adapter le device) :
-
-```bash
+lsblk -f
 sudo mkdir -p /mnt/hdd
-sudo mount /dev/sdX1 /mnt/hdd
+sudo mount /dev/sda2 /mnt/hdd      # adapter sdX2 d'après lsblk
 ```
 
 ### A.2 — Lister les snapshots
 
+Saisir la passphrase sans la laisser dans l'historique du shell :
+
 ```bash
-export BORG_PASSPHRASE='<depuis 1Password>'
+sudo -i                                   # shell root (sudo -E est refusé par la config sudoers)
+read -rs BORG_PASSPHRASE                  # coller la passphrase 1Password, Entrée (rien ne s'affiche)
+export BORG_PASSPHRASE
 borg list /mnt/hdd/backups/stephane-os
 ```
 
-### A.3 — Restaurer
+Rester dans ce shell root pour les étapes A.3 et A.4 (la variable n'y est valable que là).
 
-Sur une SD neuve flashée en Raspberry Pi OS Lite 64 bits, montée sur `/mnt/new-sd` :
+> Les archives sont nommées `os-AAAAMMJJ-HHMMSS`. Prendre la plus récente.
 
-```bash
-borg extract --progress \
-  /mnt/hdd/backups/stephane-os::<NOM_DU_SNAPSHOT> \
-  --target /mnt/new-sd
-```
+### A.3 — Préparer la SD cible
 
-Pour un seul fichier (chemin **relatif**, sans `/` initial) :
+Une image Raspberry Pi OS fraîche a une partition racine d'environ **2,4 Go** (étendue au
+premier boot seulement). Agrandir la partition 2 sur toute la SD **avant** d'extraire, puis
+reformater et monter :
 
 ```bash
-borg extract /mnt/hdd/backups/stephane-os::<SNAPSHOT> etc/ssh/sshd_config
+lsblk /dev/mmcblk0
+sudo parted /dev/mmcblk0 resizepart 2 100%
+sudo mkfs.ext4 -F /dev/mmcblk0p2
+sudo mkfs.vfat -F32 /dev/mmcblk0p1
+sudo mkdir -p /mnt/new-sd
+sudo mount /dev/mmcblk0p2 /mnt/new-sd
+sudo mkdir -p /mnt/new-sd/boot/firmware
+sudo mount /dev/mmcblk0p1 /mnt/new-sd/boot/firmware
 ```
 
-### A.4 — Vérifier ce qui n'est dans aucun dépôt git
+### A.4 — Restaurer
+
+`borg extract` n'a **pas** d'option `--target` en 1.4 : il extrait dans le répertoire courant.
+
+```bash
+cd /mnt/new-sd
+borg extract --progress --numeric-ids \
+  /mnt/hdd/backups/stephane-os::<NOM_DU_SNAPSHOT>
+echo $?     # doit afficher 0
+```
+
+L'archive **exclut** `/dev`, `/proc`, `/sys`, `/run`, `/tmp`, `/mnt` et les points de montage
+`/srv/dev-disk-by-uuid-*`. Après extraction, ces dossiers n'existent pas : **à recréer
+avant le premier boot**, sinon kernel panic (`mounting /dev on /root/dev failed`,
+`Attempted to kill init`) :
+
+```bash
+cd /mnt/new-sd
+sudo mkdir -p dev proc sys run tmp mnt
+sudo chmod 1777 tmp
+# points de montage OMV : un dossier par entrée /srv/dev-disk-by-uuid-* présente dans fstab
+grep -o '/srv/dev-disk-by-uuid-[^ ]*' etc/fstab | sort -u | sed 's|^/||' | xargs -r sudo mkdir -p
+```
+
+Une SD fraîchement flashée a un **PARTUUID différent** de l'ancienne. Le corriger dans
+`cmdline.txt` et `fstab`, sinon le noyau ne trouve pas sa racine :
+
+```bash
+OLD=$(grep -o 'root=PARTUUID=[0-9a-f]*' /mnt/new-sd/boot/firmware/cmdline.txt | cut -d= -f3)
+NEW=$(sudo blkid -s PARTUUID -o value /dev/mmcblk0p2 | cut -d- -f1)
+sudo sed -i "s/$OLD/$NEW/g" /mnt/new-sd/boot/firmware/cmdline.txt /mnt/new-sd/etc/fstab
+grep PARTUUID /mnt/new-sd/boot/firmware/cmdline.txt /mnt/new-sd/etc/fstab
+```
+
+Puis : `cd /`, `umount` la SD, `poweroff`, **couper la prise Tapo**, retirer la clé USB,
+démarrer sur la SD, **et seulement alors** rebrancher le HDD.
+
+> Le Docker data-root est `/docker` (cf. `daemon.json`). Un `/var/lib/docker` orphelin
+> (~3 Go) est embarqué dans l'archive : sans importance, à purger quand le Backlog le permet.
+
+Pour un seul fichier (chemin **relatif**, sans `/` initial), depuis n'importe quel dossier
+de travail :
+
+```bash
+cd /tmp && borg extract /mnt/hdd/backups/stephane-os::<SNAPSHOT> etc/ssh/sshd_config
+```
+
+### A.5 — Vérifier ce qui n'est dans aucun dépôt git
 
 Ces fichiers sont dans l'archive (car sous `/`), mais leur absence est **silencieuse** —
 rien ne signalera qu'ils manquent :
@@ -211,3 +277,10 @@ Points de vigilance :
 | Mot de passe admin Grafana inchangé | `GF_SECURITY_ADMIN_PASSWORD` ne s'applique qu'à une base neuve | changer via l'UI |
 | Backup Borg échoue par intermittence | Borg s'archive lui-même en sauvegardant `/` | exclure `/root/.config/borg` dans `config.yaml` |
 | Alerte OVH ne se déclenche jamais | opérateur PromQL `>` sans `bool` filtre au lieu de renvoyer 0/1 | ajouter `bool` |
+| `borg extract: unrecognized arguments: --target` | Borg 1.4 n'a pas cette option | `cd` dans la cible puis `borg extract` |
+| Kernel panic au boot de la SD restaurée (`mounting /dev on /root/dev failed`) | `/dev`, `/proc`, `/sys`, `/run`, `/tmp`, `/mnt` exclus de l'archive, donc absents | recréer ces dossiers avant de booter (A.4) |
+| Le noyau ne trouve pas sa racine après restauration | PARTUUID d'une SD neuve ≠ ancien, resté dans `cmdline.txt` / `fstab` | `sed` des deux fichiers (A.4) |
+| Racine de la SD neuve trop petite pour l'archive (26 Go) | racine d'une image fraîche = 2,4 Go avant le premier boot | agrandir la partition 2 avant d'extraire (A.3) |
+| Aucune sortie vidéo sur un Pi 5 | HDMI à brancher avant le démarrage | brancher l'écran, puis rallumer |
+| Premier backup après restauration anormalement long | cache de fichiers Borg basé sur les inodes, tous changés | normal (464 s pour l'OS lors du drill), les suivants redeviennent rapides |
+| Le HDD reste monté après un arrêt manuel de `backup-now.sh` | le `trap EXIT` du script ne démonte pas dans ce cas | `umount /srv/dev-disk-by-uuid-686E-B978` à la main |
