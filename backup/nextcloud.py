@@ -70,10 +70,10 @@ class NextcloudDumper:
         return dest
 
     def prepare(self) -> list[str]:
-        """Renvoie les chemins à sauvegarder : datadir + dump + config."""
+        """Renvoie les chemins à sauvegarder : datadir + dump + config + extra_paths."""
         dump_file = self.dump_database()
         config_dir = self.copy_config()
-        return [self.config.data_dir, str(dump_file), str(config_dir)]
+        return [self.config.data_dir, str(dump_file), str(config_dir), *self.config.extra_paths]
 
     def cleanup(self) -> None:
         if self.dump_dir.exists():

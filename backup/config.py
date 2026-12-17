@@ -40,6 +40,7 @@ class NextcloudConfig(BaseModel):
     app_container: str = "nextcloud"
     dump_dir: str = "/appdata/pi-backup/.nextcloud-dump"
     prometheus_job: str = "nextcloud_backup"
+    extra_paths: list[str] = []           # chemins additionnels dans le même repo (ex. excalidash)
 
 class ResolveConfig(BaseModel):
     borg: BorgConfig                          # repo Borg dédié (≠ repo OS, ≠ repo nextcloud)
