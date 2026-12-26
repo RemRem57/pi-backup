@@ -36,7 +36,7 @@ STALE = 120        # sans réponse de Grafana depuis ce délai : rouge lent
 # Nom d'alerte (minuscules, sans accents) -> état. Le premier motif trouvé gagne,
 # toute autre alerte active donne "warning".
 RULES = [
-    (r"raid.*(panne|actif|degrade)", "critical"),
+    (r"disque en panne|array (pas actif|degrade)", "critical"),
     (r"backup.*echoue", "critical"),
     (r"backup.*trop ancien", "due"),
 ]
