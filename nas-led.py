@@ -8,8 +8,9 @@ Usage : sudo nas-led            boucle principale (lancée par systemd)
   vert lent      tout va bien
   orange lent    backup à faire : brancher le HDD
   orange rapide  HDD en cours d'utilisation : NE PAS débrancher
-  rouge lent     alerte Grafana active, ou Grafana injoignable
+  rouge lent     alerte Grafana active, ou Grafana injoignable / pas encore démarré
   rouge rapide   grave : RAID ou backup échoué
+  orange fixe    arrêt du Pi en cours (puis rouge fixe : Pi éteint)
   éteinte        nas-led ne tourne plus
 
 Les seuils restent dans Grafana : ce script ne fait que lire les alertes actives.
@@ -17,6 +18,8 @@ Les seuils restent dans Grafana : ce script ne fait que lire les alertes actives
 import json
 import os
 import re
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -31,6 +34,7 @@ LOCK = Path(os.environ.get("NAS_LED_LOCK", "/var/lock/pi-backup.lock"))
 HDD_MOUNT = "/srv/dev-disk-by-uuid-686E-B978"
 
 POLL = 20          # secondes entre deux lectures de Grafana
+POLL_INIT = 5      # idem, tant que Grafana n'a jamais répondu (boot)
 STALE = 120        # sans réponse de Grafana depuis ce délai : rouge lent
 
 # Nom d'alerte (minuscules, sans accents) -> état. Le premier motif trouvé gagne,
@@ -81,6 +85,20 @@ def pulse(state):
         write(led, "shot", 1)
 
 
+def on_sigterm(*_):
+    """Arrêt du Pi : orange fixe, que le noyau garde après la fin du script.
+    Simple arrêt du service : LED éteinte."""
+    system = subprocess.run(["systemctl", "is-system-running"],
+                            capture_output=True, text=True).stdout.strip()
+    halting = system == "stopping"
+    for led in ("ACT", "PWR"):
+        write(led, "trigger", "none")
+    write("ACT", "brightness", 0 if halting else 1)   # inversée : 0 = allumée
+    write("PWR", "brightness", 1 if halting else 0)
+    print("arrêt du Pi en cours" if halting else "arrêt du service", flush=True)
+    sys.exit(0)
+
+
 # --- État --------------------------------------------------------------------
 
 def hdd_busy():
@@ -121,7 +139,7 @@ class Watcher(threading.Thread):
 
     def __init__(self):
         super().__init__(daemon=True)
-        self.alerts, self.last_ok = [], time.monotonic()
+        self.alerts, self.last_ok = [], None   # None : aucune réponse depuis le démarrage
 
     def run(self):
         while True:
@@ -130,13 +148,13 @@ class Watcher(threading.Thread):
                 self.last_ok = time.monotonic()
             except Exception as e:
                 print(f"Grafana injoignable : {e}", flush=True)
-            time.sleep(POLL)
+            time.sleep(POLL if self.last_ok else POLL_INIT)
 
     def state(self):
         if hdd_busy():
             return "busy"
         found = [s for _, s in self.alerts]
-        if time.monotonic() - self.last_ok > STALE:
+        if self.last_ok is None or time.monotonic() - self.last_ok > STALE:
             found.append("warning")
         return max(found, key=SEVERITY.index, default="ok")
 
@@ -168,6 +186,8 @@ def main():
     setup()
     watcher = Watcher()
     watcher.start()
+    signal.signal(signal.SIGTERM, on_sigterm)
+    time.sleep(1)      # laisse passer la première réponse : pas de flash rouge au restart
     current = None
     while True:
         state = watcher.state()
