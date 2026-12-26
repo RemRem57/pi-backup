@@ -1,0 +1,10 @@
+[Unit]
+Description=État du NAS sur la LED du Pi
+
+[Service]
+ExecStart=/usr/bin/python3 /appdata/pi-backup/nas-led.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
